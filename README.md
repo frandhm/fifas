@@ -1,108 +1,172 @@
 # ⚽ Los FIFAS
 
-Plataforma e-commerce de camisetas de fútbol con personalización, construida con **Angular 21**, **Spring Boot** y microservicios. La infraestructura de aplicación y datos descrita por el proyecto está en AWS.
-
-> **Estado de infraestructura:** este README combina la arquitectura indicada por el código y los scripts disponibles. No hay en este repositorio plantillas IaC (Terraform/CloudFormation/Bicep), Dockerfiles ni `docker-compose.yml`. Los nombres de servicios AWS concretos que no estén definidos por configuración versionada se presentan como arquitectura prevista o por confirmar, no como despliegue reproducible.
+Plataforma e-commerce de camisetas de fútbol con personalización, construida sobre una arquitectura distribuida de **microservicios** en **AWS** con **Angular 21**, **Spring Boot**, **Microsoft Entra ID (Azure AD)**, **Amazon API Gateway**, **RabbitMQ** y **Apache Kafka en modo KRaft**.
 
 ---
 
-## 📐 Arquitectura
+## 📐 Arquitectura General
+
+```mermaid
+flowchart TB
+    U([Usuario / Navegador]) --> FE["Frontend Angular (:4200)<br/>Login con Azure Entra ID → JWT"]
+    FE -->|HTTPS + Bearer JWT| APIGW["Amazon API Gateway<br/>Stage /fifas<br/>/api/usuarios, productos, carritos,<br/>notificaciones, solicitudes, mensajes,<br/>/api/rabbit, /api/kafka"]
+    APIGW --> BFF["BFF Spring Boot (:8089)<br/>Valida JWT · ProxyController (IP privada)"]
+
+    subgraph EC2["Microservicios en AWS EC2"]
+        direction LR
+        subgraph A["Instancia A (MC2)"]
+            US["usuarioService :8082"]
+            PS["productoService :8083"]
+            CS["carritoService :8084"]
+        end
+        subgraph B["Instancia B (MC1)"]
+            NS["notificacionService :8086"]
+            SS["solicitudService :8087"]
+            TS["soporteService :8088"]
+        end
+    end
+
+    BFF --> A
+    BFF --> B
+    BFF --> RS["rabbit-service :8085"]
+    BFF --> KS["kafkaService :8091"]
+
+    A --> RDS[("AWS RDS MySQL<br/>(fifas-db)")]
+    B --> RDS
+
+    RS -->|Publica eventos| MQ[("RabbitMQ (Docker)<br/>AMQP :5672 / Panel :15672")]
+    SS -->|solicitud.creada / consume| MQ
+    NS -->|notificaciones_queue| MQ
+    PS -->|producto_queue| MQ
+    TS -->|soporte_queue| MQ
+    MQ -.->|NACK → eventos_dlx| DLQ[("Colas DLQ (*_dlq)")]
+
+    KS -->|Produce / Streams / Consume| KF[("Apache Kafka KRaft<br/>:9092 / :29092")]
+    KUI["Kafka UI (:8090)"] -->|Bootstrap :29092| KF
+```
+
+### Recorrido de peticiones
+
+1. El usuario inicia sesión en el frontend mediante **Microsoft Entra ID (Azure AD)** con **MSAL** y obtiene un **JWT**.
+2. Angular envía las peticiones por **HTTPS** con `Authorization: Bearer <token>` hacia **Amazon API Gateway** (stage `/fifas`, configurado en [`frontend/src/environment/environment.ts`](frontend/src/environment/environment.ts)).
+3. API Gateway reenvía el tráfico al **BFF** (`:8089`), donde [`SecurityConfig.java`](backend/bff/src/main/java/duoc/bff/config/SecurityConfig.java) valida el token JWT como **OAuth2 Resource Server** y [`ProxyController.java`](backend/bff/src/main/java/duoc/bff/controller/ProxyController.java) enruta cada `/api/{servicio}/**` hacia la instancia EC2 correspondiente por IP privada.
+4. Los microservicios de dominio persisten sus entidades en **Amazon RDS MySQL (`fifas-db`)** mediante **Spring Data JPA** y se comunican de forma asíncrona con **RabbitMQ** y **Apache Kafka**.
+
+---
+
+## ☁️ Infraestructura Cloud (AWS)
+
+El entorno en **AWS (`us-east-1` — N. Virginia)** está compuesto por:
+
+- **Amazon API Gateway:** Puerta de entrada HTTPS con stage `/fifas` para exponer `/api/usuarios`, `/api/productos`, `/api/carritos`, `/api/notificaciones`, `/api/solicitudes`, `/api/mensajes`, `/api/rabbit` y `/api/kafka`.
+- **Amazon EC2 (`t3.micro`):** Instancias dentro de la VPC privada (`vpc-09267be7706ab4133`, con grupos de seguridad `default`, `sg_ec2` y `sg_rds`):
+  - **BFF:** Ejecuta `bff` en el puerto `8089`.
+  - **Instancia A (`MC2`):** Ejecuta `usuarioService` (`:8082`), `productoService` (`:8083`) y `carritoService` (`:8084`).
+  - **Instancia B (`MC1`):** Ejecuta `notificacionService` (`:8086`), `solicitudService` (`:8087`) y `soporteService` (`:8088`).
+  - **Instancia de mensajería:** Aloja `rabbit-service` (`:8085`) y RabbitMQ en Docker (`:5672` AMQP / `:15672` panel de administración), además del nodo para `kafkaService` (`:8091`).
+- **Amazon RDS (`fifas-db`):** Base de datos **MySQL** (`db.t3.micro`) sin acceso público directo a Internet, consumida por los 6 microservicios de dominio a través de entidades y repositorios JPA.
+
+---
+
+## 🔐 Autenticación y Seguridad (IDaaS)
+
+El sistema utiliza **Microsoft Entra ID (Azure AD)** bajo **OAuth 2.0 / OpenID Connect**:
+
+- **Frontend:** Implementado con `@azure/msal-angular` y `@azure/msal-browser` mediante flujo redirect ([`msal-config.ts`](frontend/src/app/core/auth/msal-config.ts)), protección de rutas ([`auth.guard.ts`](frontend/src/app/core/guards/auth.guard.ts)) e interceptor HTTP ([`api-auth.interceptor.ts`](frontend/src/app/core/auth/api-auth.interceptor.ts)) que adjunta el token Bearer con el scope `api://{clientId}/access_as_user`.
+- **Backend (BFF y microservicios):** Configurados como **OAuth2 Resource Server** validando `issuer-uri` y `audiences` del tenant. El BFF además convierte el claim `roles` en autoridades `ROLE_*` para el control de acceso a rutas administrativas (`/api/admin/**`).
+
+---
+
+## 🐇 Mensajería Asíncrona con RabbitMQ y DLQ
 
 ```mermaid
 flowchart LR
-    U[Usuario] --> FE[Frontend Angular / MSAL]
-    FE -->|HTTPS + Bearer JWT| APIGW[Amazon API Gateway]
-    APIGW --> BFF[BFF Spring Boot :8089<br/>valida JWT y enruta]
-    BFF --> US[usuarioService :8082]
-    BFF --> PS[productoService :8083]
-    BFF --> CS[carritoService :8084]
-    BFF --> NS[notificacionService :8086]
-    BFF --> SS[solicitudService :8087]
-    BFF --> TS[soporteService :8088]
-    BFF --> RS[rabbit-service :8085]
-    US --> DB[(MySQL en AWS RDS)]
-    PS --> DB
-    CS --> DB
-    NS --> DB
-    SS --> DB
-    TS --> DB
-    RS --> MQ[(RabbitMQ / AMQP :5672)]
-    SS --> MQ
-    NS --> MQ
-    PS --> MQ
-    TS --> MQ
+    P["Eventos publicados<br/>sesion.iniciada · carrito.agregado<br/>perfil.actualizado · compra.confirmada<br/>soporte.mensaje · carrito.confirmado<br/>solicitud.creada"] --> EX["eventos_exchange<br/>(DirectExchange)"]
+
+    EX --> NQ["notificaciones_queue"] --> NS["notificacionService → MySQL"]
+    EX --> SQ["soporte_queue"] --> TS["soporteService → MySQL"]
+    EX --> RQ["solicitudes_queue"] --> SS["solicitudService → MySQL"]
+    EX --> PQ["producto_queue"] --> PS["productoService (suma unidadesVendidas)"]
+
+    NQ -.->|basicNack| DLX["eventos_dlx"]
+    SQ -.->|basicNack| DLX
+    RQ -.->|basicNack| DLX
+    PQ -.->|basicNack| DLX
+
+    DLX --> NDLQ["notificaciones_dlq"]
+    DLX --> SDLQ["soporte_dlq"]
+    DLX --> RDLQ["solicitudes_dlq"]
+    DLX --> PDLQ["producto_dlq"]
 ```
 
-El frontend inicia sesión con el proveedor de identidad configurado y obtiene un JWT. Envía ese token como `Authorization: Bearer ...` al endpoint de API Gateway configurado en `frontend/src/environment/environment.ts`. El BFF funciona como **Backend for Frontend (BFF)**: valida el JWT y reenvía solicitudes a los servicios internos. El código del BFF contiene direcciones de servicios en una red privada AWS (`172.31.x.x`), por lo que el despliegue requiere conectividad entre esas instancias.
+- **Administración y publicación (`rabbit-service :8085`):** [`RabbitMQConfig.java`](backend/rabbit-service/src/main/java/duoc/rabbit_service/RabbitMQConfig.java) declara al iniciar (`ApplicationRunner`) el exchange principal `eventos_exchange`, el Dead Letter Exchange `eventos_dlx`, las 4 colas durables principales, las 4 colas DLQ y sus bindings. [`EventoController.java`](backend/rabbit-service/src/main/java/duoc/rabbit_service/EventoController.java) expone `POST /api/rabbit/eventos/{routingKey}` adjuntando el encabezado `propietario` extraído del JWT.
+- **Productores y consumidores:**
+  - `notificacionService` (`NotificacionListener`) consume `notificaciones_queue` y guarda notificaciones en MySQL.
+  - `soporteService` (`SoporteListener`) consume `soporte_queue` y registra tickets de soporte en MySQL.
+  - `solicitudService` (`SolicitudListener`) consume `solicitudes_queue`, persiste las órdenes y publica `solicitud.creada` en `eventos_exchange`.
+  - `productoService` (`ProductoListener`) consume `producto_queue` y actualiza `unidadesVendidas` de cada producto en MySQL.
+- **Manejo de errores y DLQ:** Todos los consumidores operan con `acknowledge-mode=manual` y `default-requeue-rejected=false`. Si un mensaje es válido confirman con `basicAck`; si falla la validación o ocurre una excepción ejecutan `basicNack(tag, false, false)` para derivar el mensaje a `eventos_dlx` y almacenarlo en su `*_dlq` correspondiente sin reencolado infinito.
 
-### Infraestructura AWS
+---
 
-Según las capturas de la consola AWS en `us-east-1` (N. Virginia), el entorno tiene:
+## ⚡ Streaming y Eventos con Apache Kafka (Modo KRaft)
 
-- **Amazon EC2:** cuatro instancias en ejecución, todas tipo `t3.micro`: `My BFF`, `My MC`, `MyRabbit` y `My MC2`. La captura muestra las instancias distribuidas entre las zonas `us-east-1a` y `us-east-1b`. `MyRabbit` tiene IP privada `172.31.16.142`; en esa instancia se ve ejecutándose `rabbit-service-0.0.1-SNAPSHOT.jar`.
-- **Amazon VPC:** una VPC disponible, ID `vpc-09267be7706ab4133`, con seis subredes. Los servicios se comunican mediante direcciones privadas dentro de la red.
-- **Grupos de seguridad:** se observan `default`, `sg_rds` y `sg_ec2`, asociados a la VPC. Las capturas no muestran sus reglas de entrada/salida.
-- **Amazon RDS:** instancia `fifas-db`, estado disponible, motor MySQL Community, clase `db.t3.micro`, en `us-east-1a`. La puerta de enlace a Internet aparece desactivada.
-- **API Gateway:** el frontend tiene configurada una URL de API Gateway en `us-east-1`. No se utiliza un balanceador de carga.
-- **RabbitMQ:** la consola indica RabbitMQ 4.2.9 y un clúster con dos nodos: `rabbit@bb468ac5f491` y `rabbit@rabbitmq-2`. La instancia `MyRabbit` aloja el servicio productor; confirma dónde corre el segundo nodo RabbitMQ si necesitas detallar el mapeo entre nodos e instancias.
+Para la arquitectura Kafka se utiliza **Apache Kafka `3.8.0` en modo KRaft** (consenso integrado `broker,controller` sin ZooKeeper), gestionado mediante [`infra/docker-compose.yml`](infra/docker-compose.yml) junto con **Kafka UI** (`provectuslabs/kafka-ui:latest`).
 
-`start-mc2.sh` arranca los JAR de `productoService`, `usuarioService` y `carritoService` en EC2, usando variables de conexión a RDS. El script no crea EC2, RDS, VPC ni reglas de red. No se encontró infraestructura como código ni archivos Docker Compose en este repositorio.
+```mermaid
+flowchart LR
+    FC["Frontend (compra)"] -->|POST /api/kafka/eventos/ventas.registradas| KS["kafkaService :8091"]
+    KS --> T1[("ventas.registradas<br/>(3 particiones)")]
+    T1 --> ST["Kafka Streams (VentasTopology)<br/>• Descarta JSON inválido<br/>• Filtra total ≤ 0<br/>• Detecta total > 100.000"]
+    ST --> T2[("ventas.alertas<br/>(3 particiones)")]
+    T2 --> AL["AlertaListener (@KafkaListener)"]
+    AL --> Q1["GET /api/kafka/alertas"]
 
-**Recorrido de red:** Angular llama por HTTPS al endpoint de API Gateway; este reenvía al BFF. El BFF invoca los microservicios en las EC2. Los servicios acceden a RDS MySQL y los productores/consumidores se conectan a RabbitMQ mediante AMQP en el puerto `5672`. No se muestra un balanceador en el entorno.
+    FA["Frontend (notify: login, carrito, perfil, compra)"] -->|POST /api/kafka/eventos/actividad.usuario| KS
+    KS --> T3[("actividad.usuario<br/>(3 particiones)")]
+    T3 --> AL
+    AL --> Q2["GET /api/kafka/actividad"]
+```
 
-### RabbitMQ y procesamiento asíncrono
-
-Los productores publican eventos en `eventos_exchange`; los servicios consumidores escuchan sus colas. El código de `backend/rabbit-service/.../RabbitMQConfig.java` declara un exchange `direct`, cuatro colas principales (`notificaciones_queue`, `soporte_queue`, `solicitudes_queue`, `producto_queue`) y cuatro DLQ. Las colas principales usan `eventos_dlx` para enrutar los mensajes rechazados a la DLQ correspondiente. Los listeners implementan ACK/NACK manual.
-
-La configuración de RabbitMQ referencia la dirección privada `172.31.16.142:5672` en varios servicios y el `rabbit-service` usa `localhost:5672` como valor local. Externaliza host, puerto, usuario y contraseña por variables de entorno para que local y cloud no dependan de valores codificados. La consola muestra un clúster RabbitMQ de dos nodos. No se encontró `docker-compose.yml` en este repositorio; documenta el comando o la forma en que se levantaron los nodos si es parte del procedimiento de despliegue. La topología versionada declara exchanges `direct`.
-
-### Flujo ejemplo: compra y notificación
-
-1. El usuario inicia sesión con el proveedor de identidad configurado y el frontend obtiene un JWT.
-2. Angular llama la URL de API Gateway configurada con el token Bearer.
-3. El BFF valida el token y enruta la solicitud al microservicio correspondiente.
-4. Un productor publica un evento en RabbitMQ con exchange y routing key.
-5. RabbitMQ aplica el binding y entrega el evento a la cola correspondiente.
-6. El `@RabbitListener` valida y procesa el evento. Confirma con ACK al terminar; en los casos codificados, NACK sin requeue deriva mensajes inválidos o fallidos a la DLQ.
-7. El servicio puede publicar otro evento para que otro dominio complete una tarea, manteniendo los servicios desacoplados.
+- **Infraestructura KRaft ([`infra/docker-compose.yml`](infra/docker-compose.yml)):**
+  - `kafka`: `apache/kafka:3.8.0` con `KAFKA_PROCESS_ROLES: broker,controller`, `KAFKA_NODE_ID: 1`, `KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093`, listener externo `PLAINTEXT://:9092`, listener interno `INTERNAL://:29092` y `KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"`.
+  - `kafka-ui`: interfaz web en `http://localhost:8090` conectada a `kafka:29092` para administrar y monitorear brokers, tópicos, particiones y mensajes.
+- **Microservicio `kafkaService` (`:8091`):**
+  - **Gestión de tópicos ([`KafkaConfig.java`](backend/kafkaService/src/main/java/duoc/kafkaService/config/KafkaConfig.java)):** Define programáticamente los tópicos `ventas.registradas`, `ventas.alertas` y `actividad.usuario` (3 particiones, 1 réplica).
+  - **Productor ([`EventoController.java`](backend/kafkaService/src/main/java/duoc/kafkaService/controller/EventoController.java)):** Expone `POST /api/kafka/eventos/{topic}` para `ventas.registradas` y `actividad.usuario`. El frontend publica eventos de compra ([`transactions.service.ts`](frontend/src/app/features/transactions/services/transactions.service.ts)) y actividad ([`notifications.service.ts`](frontend/src/app/features/notifications/services/notifications.service.ts)) en paralelo a RabbitMQ.
+  - **Kafka Streams ([`VentasTopology.java`](backend/kafkaService/src/main/java/duoc/kafkaService/config/VentasTopology.java)):** Procesa el flujo `ventas.registradas`, descarta JSON malformados y ventas con montos/cantidades no válidas, y emite alertas `AlertaVenta` en `ventas.alertas` cuando `total` supera `app.umbral-venta-grande` (`100000`).
+  - **Consumidores y consulta ([`AlertaListener.java`](backend/kafkaService/src/main/java/duoc/kafkaService/messaging/AlertaListener.java), [`ConsultaController.java`](backend/kafkaService/src/main/java/duoc/kafkaService/controller/ConsultaController.java)):** Consumen `ventas.alertas` (`groupId: kafka-service-alertas`) y `actividad.usuario` (`groupId: kafka-service-actividad`) registrando partición y offset en logs, y exponen `GET /api/kafka/alertas` y `GET /api/kafka/actividad`.
 
 ---
 
 ## 🗂️ Estructura del Proyecto
 
-```
+```text
 fifas/
+├── infra/
+│   └── docker-compose.yml      # Apache Kafka 3.8.0 (KRaft) + Kafka UI
 ├── frontend/                   # Angular 21 SPA
 │   ├── src/
 │   │   ├── app/
-│   │   │   ├── core/           # Guards, interceptors, layout, auth, models
-│   │   │   ├── features/       # Módulos funcionales
-│   │   │   │   ├── auth/       # Login / registro (MSAL)
-│   │   │   │   ├── home/       # Landing page
-│   │   │   │   ├── catalog/    # Catálogo + detalle de producto
-│   │   │   │   ├── custom-jersey/ # Personalización de camisetas
-│   │   │   │   ├── cart/       # Carrito de compras
-│   │   │   │   ├── profile/    # Perfil de usuario
-│   │   │   │   ├── transactions/ # Historial de transacciones
-│   │   │   │   ├── notifications/ # Centro de notificaciones
-│   │   │   │   └── support/    # Soporte / chat
+│   │   │   ├── core/           # Guards, interceptors MSAL, layouts, modelos
+│   │   │   ├── features/       # auth, home, catalog, custom-jersey, cart,
+│   │   │   │                   # profile, transactions, notifications, support
 │   │   │   └── share/          # Componentes y utilidades compartidas
-│   │   └── environment/        # Configuración de entorno
+│   │   └── environment/        # Configuración Azure Entra ID y API Gateway
 │   ├── angular.json
 │   ├── package.json
 │   └── tsconfig.json
-│
 ├── backend/
-│   ├── bff/                    # Backend For Frontend – Proxy central (:8089)
-│   ├── usuarioService/         # Gestión de usuarios y perfiles (:8082)
-│   ├── productoService/        # Catálogo de productos (:8083)
+│   ├── bff/                    # Backend For Frontend – Validación JWT y proxy (:8089)
+│   ├── usuarioService/         # Usuarios y perfiles (:8082)
+│   ├── productoService/        # Catálogo y consumidor producto_queue (:8083)
 │   ├── carritoService/         # Carrito de compras (:8084)
-│   ├── notificacionService/    # Notificaciones (:8086)
-│   ├── solicitudService/       # Solicitudes / órdenes (:8087)
-│   ├── soporteService/         # Mensajes de soporte/chat (:8088)
-│   └── rabbit-service/         # Publicación de eventos e inicialización de topología (:8085)
-│
-└── start-mc2.sh                # Script para levantar servicios en EC2
+│   ├── rabbit-service/         # Topología RabbitMQ (exchanges/colas/DLQ) y productor (:8085)
+│   ├── notificacionService/    # Notificaciones y consumidor notificaciones_queue (:8086)
+│   ├── solicitudService/       # Órdenes/solicitudes y consumidor solicitudes_queue (:8087)
+│   ├── soporteService/         # Soporte/chat y consumidor soporte_queue (:8088)
+│   └── kafkaService/           # Productor, Kafka Streams, consumidores y tópicos KRaft (:8091)
+└── start-mc2.sh                # Script de arranque para los JARs de la Instancia A (MC2)
 ```
 
 ---
@@ -112,17 +176,15 @@ fifas/
 | Capa | Tecnología |
 |---|---|
 | **Frontend** | Angular 21, TypeScript 5.9, TailwindCSS 4, RxJS 7.8 |
-| **Autenticación** | OAuth 2.0 / OpenID Connect con MSAL Angular 6 + MSAL Browser 5 |
+| **IDaaS / Seguridad** | Microsoft Entra ID (Azure AD), OAuth 2.0 / OIDC, MSAL Angular 6 + MSAL Browser 5, JWT |
+| **API Manager** | Amazon API Gateway |
 | **BFF** | Spring Boot 4.1, WebFlux (`WebClient`), OAuth2 Resource Server |
 | **Microservicios** | Spring Boot 3.2.5, Spring Data JPA, Bean Validation |
-| **Mensajería** | Spring AMQP / RabbitMQ – `rabbit-service` y listeners de dominio |
-| **Base de datos** | MySQL (AWS RDS) · H2 para tests |
-| **Infraestructura** | AWS (API Gateway, EC2, VPC, subredes y RDS MySQL) |
-| **Seguridad API** | OAuth 2.0 / OpenID Connect, JWT |
-| **Java** | JDK 17 |
-| **Build tools** | Maven 3.9+ (backend) · npm 11 (frontend) |
-| **Testing** | Vitest 4 (frontend) · JUnit 5 + Spring Security Test (backend) |
-| **Code quality** | Prettier (frontend) |
+| **Mensajería (Colas / DLQ)** | RabbitMQ, Spring AMQP (`eventos_exchange`, `eventos_dlx`, ACK/NACK manual) |
+| **Streaming de Eventos** | Apache Kafka `3.8.0` (modo **KRaft**, sin ZooKeeper), Spring Kafka, Kafka Streams, Kafka UI |
+| **Base de datos** | MySQL en AWS RDS (`fifas-db`) · H2 en memoria para tests |
+| **Cloud & Contenedores** | AWS (API Gateway, EC2, VPC, RDS), Docker Compose |
+| **Build & Testing** | JDK 17, Maven 3.9+ (`./mvnw`), Node.js ≥ 20, npm 11, Vitest 4, JUnit 5, Prettier |
 
 ---
 
@@ -130,13 +192,28 @@ fifas/
 
 ### Prerrequisitos
 
+- **Docker** y **Docker Compose**
 - **Node.js** ≥ 20 y **npm** ≥ 11
-- **JDK 17**
-- **Maven** 3.9+ (o usar el wrapper `./mvnw` incluido en cada servicio)
-- **MySQL** 8+ (o acceso a la instancia RDS)
-- **RabbitMQ** (requerido por `rabbit-service` y los consumidores)
+- **JDK 17** y **Maven** 3.9+ (o el wrapper `./mvnw` incluido en cada servicio)
+- **MySQL** 8+ (o acceso a la instancia AWS RDS)
+- **RabbitMQ** (instancia Docker / nodo en EC2)
 
-### Frontend
+### 1. Levantar Kafka (KRaft) y Kafka UI
+
+```bash
+docker compose -f infra/docker-compose.yml up -d
+```
+
+- **Broker Kafka KRaft:** `localhost:9092` (red interna Docker: `kafka:29092`, controlador KRaft: `:9093`)
+- **Kafka UI:** `http://localhost:8090`
+
+Para detener el entorno:
+
+```bash
+docker compose -f infra/docker-compose.yml down
+```
+
+### 2. Frontend
 
 ```bash
 cd frontend
@@ -144,69 +221,37 @@ npm install
 npm start
 ```
 
-La app se levanta en `http://localhost:4200`.
+Disponible en `http://localhost:4200`.
 
-### Backend (cada microservicio)
+### 3. Backend (BFF y Microservicios)
 
-Cada servicio se ejecuta de forma independiente. Ejemplo con `productoService`:
+Cada componente se ejecuta de forma independiente:
 
 ```bash
-cd backend/productoService
+cd backend/<servicio>
 ./mvnw spring-boot:run
 ```
 
-#### Variables de entorno requeridas por servicio
+Por ejemplo: `backend/bff`, `backend/rabbit-service`, `backend/kafkaService`, `backend/usuarioService`, `backend/productoService`, `backend/carritoService`, `backend/notificacionService`, `backend/solicitudService` y `backend/soporteService`.
 
-| Variable | Descripción | Ejemplo |
+#### Variables de entorno principales
+
+| Variable | Descripción | Ejemplo / Valor por defecto |
 |---|---|---|
-| `*_DB_URL` | URL JDBC de la base de datos | `jdbc:mysql://host:3306/erp_cloud?useSSL=true` |
-| `*_DB_USERNAME` | Usuario de la DB | `app_productos` |
-| `*_DB_PASSWORD` | Contraseña de la DB | *(secreto)* |
-| `AZURE_ISSUER_URI` | URI del emisor de tokens Azure AD | `https://login.microsoftonline.com/{tenant}/v2.0` |
-| `AZURE_API_AUDIENCE` | Client ID de la API en Azure | `4974cb3b-...` |
-| `SPRING_RABBITMQ_HOST` | Host de RabbitMQ | `localhost` en local |
-| `SPRING_RABBITMQ_PORT` | Puerto AMQP | `5672` |
-| `SPRING_RABBITMQ_USERNAME` | Usuario AMQP | *(configuración segura)* |
-| `SPRING_RABBITMQ_PASSWORD` | Contraseña AMQP | *(secreto)* |
+| `*_DB_URL` | URL JDBC de MySQL/RDS por servicio | `jdbc:mysql://host:3306/fifas-db?...` |
+| `*_DB_USERNAME` / `*_DB_PASSWORD` | Credenciales de base de datos | *(secreto)* |
+| `AZURE_ISSUER_URI` | URI del emisor JWT (Entra ID) | `https://login.microsoftonline.com/{tenant}/v2.0` |
+| `AZURE_API_AUDIENCE` | Client ID de la API en Entra ID | `4974cb3b-...` |
+| `MC1_HOST`, `MC2_HOST`, `RABBIT_HOST`, `KAFKA_HOST` | Hosts de los servicios usados por el BFF | `http://172.31.x.x` (o `http://localhost` en local) |
+| `SPRING_RABBITMQ_HOST` / `PORT` | Host y puerto AMQP de RabbitMQ | `localhost` / `5672` |
+| `SPRING_RABBITMQ_USERNAME` / `PASSWORD` | Credenciales AMQP | *(secreto)* |
+| `KAFKA_BOOTSTRAP` | Bootstrap server de Kafka KRaft | `localhost:9092` |
 
-> No guardes contraseñas, claves ni tokens en el repositorio. Hay valores de RabbitMQ escritos directamente en algunos `application.properties`; reemplázalos por variables de entorno antes de publicar o reutilizar credenciales.
+> Reemplaza los valores por defecto definidos en `application.properties` mediante variables de entorno antes de publicar o reutilizar credenciales.
 
-### BFF
+### 4. Script de arranque en EC2
 
-```bash
-cd backend/bff
-./mvnw spring-boot:run
-```
-
-El BFF escucha en el puerto **8089** y enruta solicitudes `/api/{servicio}/**` a los servicios configurados en `ProxyController`. Revisa esa clase para conocer las rutas y métodos HTTP habilitados.
-
-### Rabbit Service
-
-```bash
-cd backend/rabbit-service
-./mvnw spring-boot:run
-```
-
-Gestiona la mensajería asíncrona entre servicios a través de **RabbitMQ (AMQP)**. Expone `POST /api/rabbit/eventos/{routingKey}` en el puerto **8085** para publicar eventos. AMQP usa el puerto **5672**.
-
-### Script de despliegue rápido (EC2)
-
-El archivo [`start-mc2.sh`](start-mc2.sh) arranca en paralelo los servicios principales (`productoService`, `usuarioService`, `carritoService`) directamente desde los JARs compilados, configurando las variables de conexión a AWS RDS. Requiere que los JAR y comandos que utiliza ya existan en la instancia.
-
-```bash
-source start-mc2.sh
-```
-
----
-
-## 🔐 Autenticación
-
-El flujo de autenticación utiliza **Microsoft Identity Platform (Azure AD)**:
-
-1. El usuario inicia sesión en el proveedor de identidad configurado a través de **MSAL Redirect Flow**.
-2. El frontend obtiene un token JWT con el scope `api://{clientId}/access_as_user`.
-3. El interceptor HTTP (`apiAuthInterceptor`) adjunta el token `Bearer` a cada petición al BFF.
-4. El BFF y cada microservicio validan el JWT como **OAuth2 Resource Server**.
+[`start-mc2.sh`](start-mc2.sh) levanta en paralelo los JAR compilados de `productoService`, `usuarioService` y `carritoService` en la Instancia A (`MC2`) conectados a AWS RDS.
 
 ---
 
@@ -219,7 +264,7 @@ cd frontend
 npm test
 ```
 
-Utiliza **Vitest 4** como test runner.
+Ejecuta las pruebas unitarias con **Vitest 4**.
 
 ### Backend
 
@@ -228,25 +273,29 @@ cd backend/<servicio>
 ./mvnw test
 ```
 
-Los tests del backend usan **H2 en memoria** para no depender de MySQL.
+Ejecuta las pruebas **JUnit 5** usando **H2 en memoria** y mocks de seguridad/mensajería.
 
 ---
 
 ## 📡 Puertos por Servicio
 
-| Servicio | Puerto |
+| Servicio / Componente | Puerto |
 |---|---|
-| Frontend (dev server) | `4200` |
-| BFF | `8089` |
-| usuarioService | `8082` |
-| productoService | `8083` |
-| carritoService | `8084` |
-| notificacionService | `8086` |
-| solicitudService | `8087` |
-| soporteService | `8088` |
-| rabbit-service HTTP | `8085` |
+| Frontend (Angular dev server) | `4200` |
+| BFF (`bff`) | `8089` |
+| `usuarioService` | `8082` |
+| `productoService` | `8083` |
+| `carritoService` | `8084` |
+| `rabbit-service` (HTTP) | `8085` |
+| `notificacionService` | `8086` |
+| `solicitudService` | `8087` |
+| `soporteService` | `8088` |
+| `kafkaService` (HTTP) | `8091` |
 | RabbitMQ AMQP | `5672` |
-| RabbitMQ Management UI | `15672` si el plugin está habilitado; no se configura en este repositorio |
+| RabbitMQ Panel | `15672` |
+| Apache Kafka (KRaft `PLAINTEXT`) | `9092` |
+| Apache Kafka (KRaft `INTERNAL` / `CONTROLLER`) | `29092` / `9093` |
+| Kafka UI | `8090` (mapeado al `8080` del contenedor) |
 
 ---
 
